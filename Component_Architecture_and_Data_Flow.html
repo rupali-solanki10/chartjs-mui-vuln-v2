@@ -1,0 +1,170 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>Component Architecture & Data Flow</title>
+<style>
+  body { font-family: Arial, sans-serif; line-height: 1.4; color: #111; max-width: 960px; margin: 0 auto; padding: 24px; }
+  h1 { font-size: 20pt; }
+  h2 { font-size: 14pt; margin-top: 28px; border-bottom: 1px solid #ddd; padding-bottom: 4px; }
+  h3 { font-size: 12pt; margin-top: 12px; }
+  p { font-size: 10pt; }
+  code { font-family: "SFMono-Regular", Consolas, monospace; font-size: 9.5pt; background: #f2f2f2; padding: 1px 4px; border-radius: 3px; }
+  ul { margin-left: 1.2em; }
+  li { font-size: 10pt; margin-bottom: 4px; }
+  table { border-collapse: collapse; width: 100%; font-size: 9.5pt; margin: 8px 0; }
+  th, td { border: 1px solid #ddd; padding: 6px 8px; text-align: left; vertical-align: top; }
+  th { background: #f6f6f6; }
+</style>
+</head>
+<body>
+<h1>Component Architecture & Data Flow</h1>
+
+<h2>High-level summary</h2>
+<p>This is a React + TypeScript single-page app (Vite) for browsing security vulnerabilities across a container
+registry ecosystem: 45 groups, 740 repos, 1,030 images, 236,656 individual vulnerability findings. The source
+dataset is a single ~370MB+ JSON export, which is <strong>too large to load into a browser tab as-is</strong>.
+It is chunked once, at build time, into small static JSON files (a fleet-wide manifest, one file per image, and a
+cross-fleet CVE index); the running app only ever fetches whichever small file it currently needs, cached and
+de-duplicated through React Query. There is no backend server and no client-side dataset caching layer — the
+static files themselves, plus HTTP caching on whatever serves them, are the only "cache" that exists.</p>
+
+<h2>Key files and responsibilities</h2>
+<table>
+  <tr><th>File</th><th>Responsibility</th></tr>
+  <tr><td><code>scripts/prepare-data.mjs</code></td><td>Build-time-only script. Accepts a local file path or an
+    http(s) URL as its source, parses the raw export once (in Node, not in the browser), and writes
+    <code>public/data/manifest.json</code> (~320KB — every group/repo/image plus severity roll-ups and
+    pre-aggregated fleet-wide chart data), <code>public/data/images/&lt;id&gt;.json</code> (one file per image,
+    ~230KB average, 1,030 files total, full vulnerability array), and <code>public/data/cve-index.json</code>
+    (~300KB — every distinct CVE across the fleet, for search suggestions).</td></tr>
+  <tr><td><code>src/types.ts</code></td><td>Domain types: <code>Vulnerability</code>, <code>Image</code>,
+    <code>Metadata</code>, <code>FilterState</code>, <code>Manifest</code>/<code>ManifestImage</code>/
+    <code>ManifestGroup</code>, <code>CveIndexEntry</code>. Single source of truth for shapes used across the app.</td></tr>
+  <tr><td><code>src/api/staticClient.ts</code></td><td>Thin <code>fetch</code> wrapper around
+    <code>public/data/*.json</code> (base URL from <code>VITE_DATA_BASE_URL</code>, defaults to
+    <code>/data</code>).</td></tr>
+  <tr><td><code>src/api/hooks.ts</code></td><td>The app's entire data-fetching layer, built on React Query:
+    <code>useManifest()</code>, <code>useImage(imageId)</code>, <code>useCveSearch(query)</code>. React Query's
+    cache is the shared state — any component calling a given hook gets the same cached data and in-flight
+    requests are de-duplicated automatically.</td></tr>
+  <tr><td><code>src/api/queryClient.ts</code></td><td><code>QueryClient</code> instance (retry: 1, no
+    refetch-on-window-focus — this dataset is static for the life of a deploy).</td></tr>
+  <tr><td><code>src/context/dataLoader.ts</code></td><td><code>useImageData(imageId)</code> — a thin wrapper
+    around <code>useImage()</code> returning <code>{ image, loading, error }</code>, so page components don't
+    need to know the fetching/caching mechanics underneath.</td></tr>
+  <tr><td><code>src/context/usePreferences.ts</code> /<br/><code>PreferencesContext.tsx</code></td><td>Plain
+    React Context + <code>localStorage</code> (not React Query — this is client-only state with no server
+    counterpart). Holds theme (light/dark/system) and table density. Resolves the "system" theme against
+    <code>prefers-color-scheme</code>, live — a listener on that media query means toggling OS dark mode updates
+    the app immediately, no reload.</td></tr>
+  <tr><td><code>src/AppRoot.tsx</code></td><td>Builds the MUI theme from the resolved preference and wraps the
+    app in <code>QueryClientProvider</code>. Kept separate from <code>main.tsx</code> because it needs to read
+    <code>usePreferences()</code> from inside <code>&lt;PreferencesProvider&gt;</code>.</td></tr>
+  <tr><td><code>src/pages/Overview.tsx</code></td><td>Route <code>/</code>. Fleet-wide entry point: KPI cards
+    (images/findings/critical/exposed), the AI-vs-manual triage composition chart, and a searchable, sortable,
+    virtualized list of all 1,030 images with a group filter.</td></tr>
+  <tr><td><code>src/pages/Dashboard.tsx</code></td><td>Route <code>/image/:imageId</code>. The per-image
+    dashboard: filter row, the Analysis/AI Analysis toggles, the filter-impact summary, the critical watchlist,
+    the three chart types, and the vulnerability table. Filters are synced to the URL query string, so a
+    filtered view is bookmarkable and survives a reload.</td></tr>
+  <tr><td><code>src/pages/VulnDetail.tsx</code></td><td>Route <code>/image/:imageId/vuln/:cve</code>. Single
+    finding detail. Also reads optional <code>?pkg=&amp;ver=</code> query params — see "Architecture decisions"
+    below for why.</td></tr>
+  <tr><td><code>src/pages/Preferences.tsx</code></td><td>Route <code>/preferences</code>. Theme, table density,
+    reset to defaults.</td></tr>
+  <tr><td><code>src/utils/useFilteredVulns.ts</code></td><td>Builds inverted indices (severity/owner/kaiStatus
+    → <code>Set&lt;number&gt;</code> of row indices) over the current image's vulnerability array once, then
+    answers each filter change by intersecting sets rather than re-scanning the array.</td></tr>
+  <tr><td><code>src/utils/useUrlFilterState.ts</code></td><td>Drop-in replacement for
+    <code>useState&lt;FilterState&gt;</code> that reads/writes filters to the URL query string instead of local
+    state.</td></tr>
+  <tr><td><code>src/utils/useChartTheme.ts</code></td><td>Pulls font family, text color, grid color, and accent
+    color out of the live MUI theme, so the three Chart.js-based charts track light/dark mode and the app's own
+    type system.</td></tr>
+  <tr><td><code>src/utils/dataUtils.ts</code></td><td>Pure transforms over a <code>Vulnerability[]</code>:
+    <code>flattenVulns</code> (also assigns each finding a stable <code>rowId</code>), <code>aggregateSeverityCounts</code>,
+    <code>groupByOwnerAndSeverity</code>, <code>topPackagesByVulnCount</code>, <code>timeSeriesByMonth</code>,
+    <code>cvssBuckets</code>, <code>countRiskFactors</code>/<code>riskFactorNames</code>,
+    <code>computeRiskScore</code>/<code>topRiskFindings</code> (the critical-watchlist ranking).</td></tr>
+  <tr><td><code>src/theme.ts</code></td><td><code>SEVERITY_COLORS</code> and <code>TRIAGE_COLORS</code> — single
+    source of truth for those two color scales, imported everywhere they're needed. <code>createAppTheme(mode)</code>
+    builds the actual MUI theme (Space Grotesk for headers, Inter for body/dense tables, IBM Plex Mono for
+    identifiers).</td></tr>
+</table>
+
+<h3>Components</h3>
+<table>
+  <tr><th>Component</th><th>Role</th></tr>
+  <tr><td><code>SeverityChip.tsx</code></td><td>Color-coded severity chip, mode-aware (separate light/dark
+    palettes) — used everywhere severity is displayed instead of rendering it as plain text.</td></tr>
+  <tr><td><code>SearchAutocomplete.tsx</code></td><td>Live suggestions combining the open image's own findings
+    (instant, in-memory) with an ecosystem-wide CVE search (the CVE index fetched once, filtered client-side per
+    keystroke).</td></tr>
+  <tr><td><code>VulnTable.tsx</code></td><td>Virtualized, sortable, filterable table; defaults to CVSS
+    descending. Row selection is a <em>controlled</em> prop (<code>selectedRowIds</code> +
+    <code>onSelectionChange</code>, keyed by each row's <code>rowId</code>) rather than internal state, so it
+    stays in sync with the comparison drawer. Includes CSV export.</td></tr>
+  <tr><td><code>FilterControls.tsx</code></td><td>Severity, owner, and date-range filters, plus a slot for
+    injecting the search box.</td></tr>
+  <tr><td><code>AnalysisToggle.tsx</code></td><td>The "Analysis" / "AI Analysis" action buttons — colored toggle
+    pills, each showing a live count of how many of the current image's findings carry that kaiStatus value and
+    a proportional fill representing that share, rather than plain on/off buttons.</td></tr>
+  <tr><td><code>FilterSummary.tsx</code></td><td>"Showing X of Y" line plus a severity-segmented bar: each
+    severity gets a band sized to its share of the total, split into a solid "still visible" portion and a
+    dimmed "hidden by the current filters" portion of the same color — so it shows which severities the active
+    filters are actually affecting, not just an aggregate percentage.</td></tr>
+  <tr><td><code>ComparisonDrawer.tsx</code></td><td>Side-by-side comparison: one row per attribute, one column
+    per selected finding. Rows where the selected findings don't fully agree are tinted, and each column has a
+    control to drop that finding from the comparison.</td></tr>
+  <tr><td><code>SeverityChart.tsx</code> / <code>RiskFactorsChart.tsx</code> /<br/><code>TimeSeriesChart.tsx</code></td>
+    <td>Per-image severity distribution, risk-factor frequency, and trend-over-time charts (Chart.js via
+    <code>react-chartjs-2</code>), themed through <code>useChartTheme</code>.</td></tr>
+  <tr><td><code>TriageCompositionChart.tsx</code></td><td>Fleet-wide only. Shows, per severity tier, how much of
+    it is unreviewed vs. cleared by manual review vs. cleared by AI review — the "relationship between AI and
+    manual analysis" view.</td></tr>
+  <tr><td><code>CriticalWatchlist.tsx</code></td><td>Ranks the currently-filtered findings by a composite risk
+    score (not severity alone) and renders each as a ring-gauge row: severity + CVSS + an exploit signal read
+    from <code>riskFactors</code> + risk-factor count, with a penalty for anything already cleared by
+    kaiStatus.</td></tr>
+</table>
+
+<h2>Architecture decisions</h2>
+<p>A few choices worth knowing the reasoning behind, since the reasoning isn't always obvious from the code alone:</p>
+<ul>
+  <li><strong>All the expensive data processing happens at build time, not in the browser.</strong> The source
+    export is a single ~370MB+ JSON file — far too large to parse or hold in memory inside a browser tab.
+    <code>scripts/prepare-data.mjs</code> runs once, in Node, and slices it into a small fleet-wide manifest, one
+    file per image, and a cross-fleet CVE index. The running app never touches the raw export at all; it only
+    ever fetches whichever of those small files it currently needs, and React Query's normal per-request caching
+    is enough to keep things fast. There's no dataset cache to manage at runtime, because there's no full copy
+    of the dataset in the browser to begin with.</li>
+  <li><strong>Every finding carries a stable <code>rowId</code>, separate from its CVE id.</strong> The same CVE
+    can legitimately appear more than once within a single image — once per affected package (a Spring
+    vulnerability, say, flagged separately against <code>spring-web</code>, <code>spring-core</code>, and
+    <code>spring-expression</code> in the same image). Because of that, <code>cve</code> alone can't safely
+    identify one specific row. <code>flattenVulns()</code> assigns each finding a <code>rowId</code> (its
+    position in the image's array) as soon as the image loads, and table selection, the comparison view, and the
+    detail-view link all key off that id rather than the CVE string. The detail-view route additionally accepts
+    <code>?pkg=&amp;ver=</code>, so it can point at one exact finding even when several rows share a CVE.</li>
+  <li><strong>Filtering is index-driven.</strong> <code>useFilteredVulns.ts</code> builds a small map from each
+    filterable value (severity, owner, kaiStatus) to the set of row positions that have it, once per image load,
+    and answers every filter or toggle change by intersecting sets rather than rescanning the array.</li>
+  <li><strong>Analysis and AI Analysis are independent toggles.</strong> <code>excludeKaiStatus</code> is a list
+    of values to exclude rather than a single value, so both can be active — or inactive — at the same time,
+    with each one shown as a colored pill carrying a live count of how many findings it would hide.</li>
+  <li><strong>Charts are themed through the app's own design system.</strong> <code>useChartTheme.ts</code>
+    pulls font family, text/grid color, and accent color from the live MUI theme, so the three Chart.js charts
+    track light/dark mode and match the rest of the app rather than rendering with Chart.js's own look. Each
+    chart's heading comes from the surrounding card, not from an internal chart title.</li>
+  <li><strong>Filter impact is shown as a severity-segmented bar.</strong> Each severity gets a band sized to
+    its share of the total, split into a solid "still visible" portion and a dimmed "hidden by the current
+    filters" portion of the same color — enough to see at a glance which severities the active filters are
+    actually affecting, not just an overall percentage.</li>
+  <li><strong>Comparison is a table, not a set of cards.</strong> One row per attribute, one column per selected
+    finding, so every attribute lines up across whatever's being compared. Rows where the selected findings
+    don't fully agree are tinted, so the differences are what stand out.</li>
+</ul>
+
+</body>
+</html>
